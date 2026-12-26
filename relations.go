@@ -8,7 +8,11 @@ import (
 	"github.com/surrealdb/surrealdb.go/pkg/models"
 )
 
+// Relate creates a graph edge from -> edge -> to and returns the edge record.
 func (m Model[T]) Relate(ctx context.Context, from models.RecordID, edge string, to models.RecordID, content map[string]any) (map[string]any, error) {
+	if !validIdentifier(edge) {
+		return nil, fmt.Errorf("surrealgoorm: invalid edge table %q", edge)
+	}
 	q := surrealql.Relate(from, edge, to)
 	if len(content) > 0 {
 		q = q.Content(content)
@@ -24,6 +28,15 @@ func (m Model[T]) Relate(ctx context.Context, from models.RecordID, edge string,
 	return rows[0], nil
 }
 
+// Unrelate deletes every from -> edge -> to edge.
+func (m Model[T]) Unrelate(ctx context.Context, from models.RecordID, edge string, to models.RecordID) error {
+	if !validIdentifier(edge) {
+		return fmt.Errorf("surrealgoorm: invalid edge table %q", edge)
+	}
+	_, err := m.queryMaps(ctx, "DELETE $from->"+edge+" WHERE out = $to", map[string]any{"from": from, "to": to})
+	return err
+}
+
 // HasMany returns all records in the related table whose foreign key matches
 // the local key of the records produced by this query.
 //
@@ -37,22 +50,20 @@ func (m Model[T]) Relate(ctx context.Context, from models.RecordID, edge string,
 //	    WhereEq("id", userID).
 //	    HasMany[Post](ctx, "post", "user_id")
 func (m *Model[T]) HasMany[R any](ctx context.Context, relatedTable, foreignKey string) (*[]R, error) {
-	parents, err := m.Get(ctx)
+	parents, err := m.All(ctx)
 	if err != nil {
 		return nil, err
 	}
-	keys := make([]any, 0, len(*parents))
-	for i := range *parents {
-		if id, ok := getID(&(*parents)[i]); ok {
-			keys = append(keys, id)
+	keys := make([]any, 0, len(parents)*2)
+	for i := range parents {
+		if id, ok := getID(&parents[i]); ok {
+			keys = appendKeyForms(keys, m.recordID(id))
 		}
 	}
 	if len(keys) == 0 {
 		return nil, nil
 	}
-	q := newModel[R](m.client, relatedTable)
-	q.sq.Where(foreignKey+" IN ?", keys)
-	return q.Get(ctx)
+	return newModel[R](m.client, relatedTable).WhereIn(foreignKey, keys).Get(ctx)
 }
 
 // HasOne is like HasMany but returns a single related record.
@@ -84,12 +95,8 @@ func (m *Model[T]) BelongsTo[R any](ctx context.Context, parentTable, foreignKey
 	if record == nil {
 		return nil, nil
 	}
-	attrs, err := structToMap(record)
-	if err != nil {
-		return nil, err
-	}
-	fkValue, ok := attrs[foreignKey]
-	if !ok || fkValue == nil {
+	fkValue, ok := fieldValue(record, foreignKey)
+	if !ok {
 		return nil, nil
 	}
 	return newModel[R](m.client, parentTable).Find(ctx, fkValue)
@@ -113,7 +120,7 @@ func (m *Model[T]) Associate[R any](ctx context.Context, foreignKey string, pare
 	if !ok || parentID == nil {
 		return nil, ErrNotFound
 	}
-	return m.Update(ctx, id, map[string]any{foreignKey: parentID})
+	return m.unfiltered().Update(ctx, id, map[string]any{foreignKey: parentID})
 }
 
 // Dissociate clears the foreign key on the child record and persists the change.
@@ -129,7 +136,7 @@ func (m *Model[T]) Dissociate(ctx context.Context, foreignKey string) (*T, error
 	if !ok || id == nil {
 		return nil, ErrNotFound
 	}
-	return m.Update(ctx, id, map[string]any{foreignKey: nil})
+	return m.unfiltered().Update(ctx, id, map[string]any{foreignKey: nil})
 }
 
 // HasMany returns all records in the related table whose foreign key matches

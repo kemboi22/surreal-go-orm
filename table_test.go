@@ -38,7 +38,7 @@ func TestTableInt(t *testing.T) {
 func TestTableBool(t *testing.T) {
 	table := &Table{Name: "users"}
 	col := table.Bool("active")
-	if col.Name != "active" || col.Type != "boolean" {
+	if col.Name != "active" || col.Type != "bool" {
 		t.Errorf("Bool() created wrong column: %+v", col)
 	}
 }
@@ -224,7 +224,7 @@ func TestTableBuildAllModifiers(t *testing.T) {
 	if !strings.Contains(got, "DEFINE INDEX sku_unique") {
 		t.Error("Build() should contain unique index")
 	}
-	if !strings.Contains(got, "type object FLEXIBLE") {
+	if !strings.Contains(got, "type option<object> FLEXIBLE") {
 		t.Error("Build() should contain FLEXIBLE for object fields")
 	}
 	if !strings.Contains(got, "DEFAULT 'N/A'") {
@@ -281,7 +281,7 @@ func TestFormatValueFloat(t *testing.T) {
 
 func TestFormatValueStringWithQuotes(t *testing.T) {
 	got := formatValue("it's")
-	want := "'it's'"
+	want := `'it\'s'`
 	if got != want {
 		t.Errorf("formatValue(\"it's\") = '%s', want '%s'", got, want)
 	}

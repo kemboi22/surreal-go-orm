@@ -189,21 +189,18 @@ func TestFilterAttrsGuarded(t *testing.T) {
 	}
 }
 
-func TestInsertWhereClause(t *testing.T) {
-	cases := []struct {
-		sql, want string
-	}{
-		{"SELECT * FROM users", "SELECT * FROM users WHERE deleted_at IS NONE"},
-		{"SELECT * FROM users WHERE age > 5", "SELECT * FROM users WHERE deleted_at IS NONE AND age > 5"},
-		{"SELECT * FROM users ORDER BY name LIMIT 5", "SELECT * FROM users WHERE deleted_at IS NONE ORDER BY name LIMIT 5"},
-		{"SELECT * FROM users LIMIT 5", "SELECT * FROM users WHERE deleted_at IS NONE LIMIT 5"},
-		{"SELECT * FROM users FETCH posts", "SELECT * FROM users WHERE deleted_at IS NONE FETCH posts"},
-		{"SELECT * FROM ONLY users", "SELECT * FROM ONLY users WHERE deleted_at IS NONE"},
+func TestSoftDeleteScopePlacement(t *testing.T) {
+	q := Query[testUser](nil, "users")
+	cases := []struct{ got, want string }{
+		{q.ToSQL(), "SELECT * FROM users WHERE deleted_at IS NONE"},
+		{q.Where("age", ">", 5).ToSQL(), "SELECT * FROM users WHERE deleted_at IS NONE AND age > 5"},
+		{q.OrderBy("name").Limit(5).ToSQL(), "SELECT * FROM users WHERE deleted_at IS NONE ORDER BY name LIMIT 5"},
+		{q.WhereEq("a", 1).OrWhereEq("b", 2).ToSQL(), "SELECT * FROM users WHERE deleted_at IS NONE AND (a = 1 OR b = 2)"},
+		{q.Where("a = 1 OR b", "=", 2).ToSQL(), "SELECT * FROM users WHERE deleted_at IS NONE AND (a = 1 OR b = 2)"},
 	}
 	for _, c := range cases {
-		got := insertWhereClause(c.sql, "deleted_at IS NONE")
-		if got != c.want {
-			t.Errorf("insertWhereClause(%q) = %q, want %q", c.sql, got, c.want)
+		if c.got != c.want {
+			t.Errorf("got  %s\nwant %s", c.got, c.want)
 		}
 	}
 }
@@ -242,7 +239,7 @@ func TestWhereMirrorsConditions(t *testing.T) {
 	if len(model.state.conds) != 2 {
 		t.Fatalf("expected 2 mirrored conditions, got %d", len(model.state.conds))
 	}
-	if model.state.conds[0].sql != "type::field(?) = ?" {
+	if model.state.conds[0].sql != "active = $p1" {
 		t.Errorf("unexpected first condition: %q", model.state.conds[0].sql)
 	}
 }

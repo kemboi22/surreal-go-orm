@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	surrealgoorm "github.com/kemboi22/surreal-go-orm"
@@ -17,9 +18,13 @@ const DefaultTable = "migrations"
 // Migrator runs migrations in order and remembers which ones have been
 // applied, so each runs once and can be rolled back.
 //
-// A migration and its bookkeeping record are separate statements. If a
-// migration fails halfway it is not recorded and will run again, so prefer the
-// Schema helpers, which are safe to repeat. Run one Migrator at a time.
+// A file migration and its bookkeeping record are committed in one
+// transaction, so it either applies completely or not at all. Go migrations
+// record themselves in a separate step; one that fails halfway runs again next
+// time, so prefer the Schema helpers, which are safe to repeat.
+//
+// Up and Rollback hold a lock in the database, so two deploys cannot migrate
+// at the same time.
 type Migrator struct {
 	// Table overrides DefaultTable.
 	Table string
@@ -94,9 +99,110 @@ func lastBatch(applied map[string]Record) int {
 	return last
 }
 
+// ErrLocked is returned when another migration run holds the lock.
+var ErrLocked = errors.New("migrator: migrations are locked by another run; if it crashed, unlock and try again")
+
+func (m *Migrator) lockSQL(verb string) string { return verb + " " + m.Table + "_lock:held" }
+
+func (m *Migrator) lock(ctx context.Context) (release func(), err error) {
+	if m.db == nil {
+		return nil, errors.New("migrator: no database connection")
+	}
+	if err := surrealgoorm.Exec(ctx, m.db, m.lockSQL("CREATE")+" SET since = time::now()", nil); err != nil {
+		if strings.Contains(err.Error(), "already exists") {
+			return nil, ErrLocked
+		}
+		return nil, fmt.Errorf("migrator: locking: %w", err)
+	}
+	return func() {
+		// Release even when ctx was cancelled mid-migration.
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = m.Unlock(cctx)
+	}, nil
+}
+
+// Unlock removes a lock left behind by a run that crashed. Make sure no
+// migration is still running first.
+func (m *Migrator) Unlock(ctx context.Context) error {
+	return surrealgoorm.Exec(ctx, m.db, m.lockSQL("DELETE"), nil)
+}
+
+// apply runs a migration and records it.
+func (m *Migrator) apply(ctx context.Context, mig surrealgoorm.Migration, batch int) error {
+	rec := &Record{Name: mig.Name(), Batch: batch, RanAt: time.Now()}
+	if f, ok := mig.(*FileMigration); ok && inTransaction(f.up) {
+		return m.transact(ctx, f.up,
+			"CREATE "+m.Table+" SET name = $_mig_name, batch = $_mig_batch, ran_at = $_mig_ran_at",
+			map[string]any{"_mig_name": rec.Name, "_mig_batch": rec.Batch, "_mig_ran_at": rec.RanAt})
+	}
+	if err := mig.Up(ctx, m.schema()); err != nil {
+		return err
+	}
+	_, err := m.records().Create(ctx, rec)
+	return err
+}
+
+// revert undoes a migration and removes its record.
+func (m *Migrator) revert(ctx context.Context, mig surrealgoorm.Migration, rec Record) error {
+	if f, ok := mig.(*FileMigration); ok && f.hasDown && inTransaction(f.down) {
+		return m.transact(ctx, f.down, "DELETE "+m.Table+" WHERE name = $_mig_name",
+			map[string]any{"_mig_name": rec.Name})
+	}
+	if err := mig.Down(ctx, m.schema()); err != nil {
+		return err
+	}
+	return m.records().Delete(ctx, rec.ID)
+}
+
+// transact runs script and the bookkeeping statement atomically. The line
+// break and semicolon after script close a trailing comment or an unfinished
+// last statement.
+func (m *Migrator) transact(ctx context.Context, script, bookkeeping string, vars map[string]any) error {
+	err := surrealgoorm.Exec(ctx, m.db, "BEGIN;\n"+script+"\n;\n"+bookkeeping+";\nCOMMIT;", vars)
+	return rootCause(err)
+}
+
+// rootCause drops the errors SurrealDB reports for the statements around the
+// one that actually failed.
+func rootCause(err error) error {
+	joined, ok := err.(interface{ Unwrap() []error })
+	if !ok {
+		return err
+	}
+	var real []error
+	for _, e := range flatten(joined.Unwrap()) {
+		msg := e.Error()
+		if !strings.Contains(msg, "was not executed due to a") && !strings.HasPrefix(msg, "Cannot COMMIT") {
+			real = append(real, e)
+		}
+	}
+	if len(real) == 0 {
+		return err
+	}
+	return errors.Join(real...)
+}
+
+func flatten(errs []error) []error {
+	var out []error
+	for _, e := range errs {
+		if j, ok := e.(interface{ Unwrap() []error }); ok {
+			out = append(out, flatten(j.Unwrap())...)
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
 // Up applies every pending migration as one batch and returns the names that
 // ran. It stops at the first failure.
 func (m *Migrator) Up(ctx context.Context) ([]string, error) {
+	release, err := m.lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	applied, err := m.applied(ctx)
 	if err != nil {
 		return nil, err
@@ -107,12 +213,8 @@ func (m *Migrator) Up(ctx context.Context) ([]string, error) {
 		if _, ok := applied[mig.Name()]; ok {
 			continue
 		}
-		if err := mig.Up(ctx, m.schema()); err != nil {
+		if err := m.apply(ctx, mig, batch); err != nil {
 			return ran, fmt.Errorf("migrator: %s: %w", mig.Name(), err)
-		}
-		rec := &Record{Name: mig.Name(), Batch: batch, RanAt: time.Now()}
-		if _, err := m.records().Create(ctx, rec); err != nil {
-			return ran, fmt.Errorf("migrator: recording %s: %w", mig.Name(), err)
 		}
 		ran = append(ran, mig.Name())
 	}
@@ -122,6 +224,11 @@ func (m *Migrator) Up(ctx context.Context) ([]string, error) {
 // Rollback reverts the most recent batch, newest migration first, and returns
 // the names that were reverted.
 func (m *Migrator) Rollback(ctx context.Context) ([]string, error) {
+	release, err := m.lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	applied, err := m.applied(ctx)
 	if err != nil {
 		return nil, err
@@ -142,11 +249,8 @@ func (m *Migrator) Rollback(ctx context.Context) ([]string, error) {
 		if !ok || rec.Batch != batch {
 			continue
 		}
-		if err := mig.Down(ctx, m.schema()); err != nil {
+		if err := m.revert(ctx, mig, rec); err != nil {
 			return reverted, fmt.Errorf("migrator: %s: %w", mig.Name(), err)
-		}
-		if err := m.records().Delete(ctx, rec.ID); err != nil {
-			return reverted, fmt.Errorf("migrator: unrecording %s: %w", mig.Name(), err)
 		}
 		reverted = append(reverted, mig.Name())
 	}

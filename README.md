@@ -42,7 +42,7 @@ Requires Go 1.27 or newer. Tested against SurrealDB 4.1.
 - Create, update, upsert, bulk insert and atomic counters
 - Timestamps, soft deletes, lifecycle hooks and mass assignment rules
 - Eager loading for has-many, has-one, belongs-to, graph edges and record links, including nested relations
-- Schema builder, and migrations with rollback
+- Schema builder, and `.surql` file migrations with rollback (`make migrate-up`)
 - Transactions, and raw SurrealQL when you need it
 
 ## Documentation

@@ -60,12 +60,116 @@ t.Raw("DEFINE EVENT ...")              // anything else
 
 ## Migrations
 
-A migration has a unique name, an `Up` and a `Down`:
+Migrations are plain SurrealQL files, created and run with the `surrealorm` command.
+
+### Set up
+
+Add the command to your project as a Go tool:
+
+```bash
+go get -tool github.com/kemboi22/surreal-go-orm/cmd/surrealorm
+```
+
+Put your connection settings in a `.env` file, and keep it out of git:
+
+```bash
+SURREALDB_URL=ws://localhost:8000
+SURREALDB_NS=app
+SURREALDB_DB=app
+SURREALDB_USER=root
+SURREALDB_PASS=root
+```
+
+Then add these targets to your `Makefile`. Recipe lines must start with a tab:
+
+```make
+-include .env
+export
+
+migrate-init:
+	go tool surrealorm init
+migrate-create:
+	go tool surrealorm create "$(name)"
+migrate-up:
+	go tool surrealorm up
+migrate-down:
+	go tool surrealorm down
+migrate-status:
+	go tool surrealorm status
+migrate-unlock:
+	go tool surrealorm unlock
+```
+
+### Everyday use
+
+```bash
+make migrate-init                      # once: create the namespace and database
+make migrate-create name=create_user   # write a new pair of files
+make migrate-up                        # run everything pending
+make migrate-status                    # see what has run
+make migrate-down                      # undo the latest batch
+```
+
+`migrate-create` writes two files into `migrations/`:
+
+```
+migrations/20260102150405_create_user.up.surql
+migrations/20260102150405_create_user.down.surql
+```
+
+Edit them, then run `make migrate-up`. Names in these forms start with useful content; anything else starts empty:
+
+| Name | Starts with |
+|------|-------------|
+| `create_user` | `DEFINE TABLE user` and its `REMOVE TABLE` |
+| `add_phone_to_user` | `DEFINE FIELD phone ON user` and its `REMOVE FIELD` |
+
+### How they run
+
+- Files run in name order, so the timestamp decides. Applied names are recorded in a `migrations` table.
+- Each file runs in a transaction with its record. If any statement fails, nothing in that file is kept, and `up` stops there.
+- Everything applied by one `up` is a batch, and `down` undoes the latest batch.
+- A lock stops two runs overlapping. If a run is killed and leaves the lock behind, use `make migrate-unlock`.
+- Do not edit a file that has already been applied. Create a new migration instead.
+
+Do not write `BEGIN` or `COMMIT` in a file. For the rare statement that cannot run in a transaction, put this on its own line in the file:
+
+```sql
+-- migrate:no-transaction
+```
+
+### Running migrations from your program
+
+Compile the files into your binary and apply them with the `migrator` package:
+
+```go
+//go:embed migrations/*.surql
+var files embed.FS
+
+func migrate(ctx context.Context, db *surrealdb.DB) error {
+	dir, err := fs.Sub(files, "migrations")
+	if err != nil {
+		return err
+	}
+	list, err := migrator.Load(dir)
+	if err != nil {
+		return err
+	}
+	_, err = migrator.New(db, list...).Up(ctx)
+	return err
+}
+```
+
+`Rollback`, `Status` and `Unlock` are available too. If another process is already migrating, `Up` returns `migrator.ErrLocked`.
+
+### Migrations in Go
+
+When a change needs program logic, implement `orm.Migration`:
 
 ```go
 type CreateUsers struct{}
 
-func (CreateUsers) Name() string { return "001_create_users" }
+func (CreateUsers) Name() string { return "20260102150405_create_user" }
 
 func (CreateUsers) Up(ctx context.Context, s orm.Schema) error {
 	return s.CreateTable(ctx, "user", func(t *orm.Table) {
@@ -79,16 +183,6 @@ func (CreateUsers) Down(ctx context.Context, s orm.Schema) error {
 }
 ```
 
-Run them with the `migrator` package, which records what has been applied in a `migrations` table:
-
-```go
-m := migrator.New(db, CreateUsers{}, CreatePosts{})
-
-ran, err := m.Up(ctx)            // apply everything pending, in order
-reverted, err := m.Rollback(ctx) // undo the latest batch
-status, err := m.Status(ctx)     // list every migration
-```
-
-`Up` stops at the first failure. That migration is not recorded, so it runs again next time; the schema helpers are safe to repeat, but check any raw statements. There is no lock, so run migrations from one process, such as a deploy step.
+Pass them to `migrator.New`, which runs migrations in the order given. The command only sees `.surql` files, so run Go migrations from your program. They are not wrapped in a transaction: one that fails halfway runs again next time.
 
 The older `AutoMigrator` runs every migration on every call and keeps no record.

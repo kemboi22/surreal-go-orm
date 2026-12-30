@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/surrealdb/surrealdb.go"
 )
@@ -53,6 +54,42 @@ func Begin(ctx context.Context, db *surrealdb.DB) (*Transaction, error) {
 	return &Transaction{tx: tx}, nil
 }
 
+// Transact runs fn inside a transaction. It commits when fn returns nil and
+// rolls back when fn returns an error or panics.
+//
+//	err := surrealgoorm.Transact(ctx, db, func(tx *surrealgoorm.Transaction) error {
+//	    user, err := tx.Query[User]().Create(ctx, &User{Name: "Alice"})
+//	    if err != nil {
+//	        return err
+//	    }
+//	    _, err = tx.Query[Post]().Create(ctx, &Post{Title: "Hello", UserID: user.ID})
+//	    return err
+//	})
+func Transact(ctx context.Context, db *surrealdb.DB, fn func(tx *Transaction) error) (err error) {
+	tx, err := Begin(ctx, db)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if tx.IsClosed() {
+			return
+		}
+		// Roll back even if ctx was cancelled, or the server keeps it open.
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if cerr := tx.Cancel(cctx); cerr != nil && err != nil {
+			err = errors.Join(err, cerr)
+		}
+	}()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if tx.IsClosed() {
+		return nil
+	}
+	return tx.Commit(ctx)
+}
+
 // Commit commits the transaction, making all changes permanent. After Commit,
 // the transaction cannot be used anymore.
 func (t *Transaction) Commit(ctx context.Context) error {
@@ -95,8 +132,8 @@ func (t *Transaction) IsClosed() bool {
 // Example:
 //
 //	user, err := tx.Query[User]("user").Create(ctx, &User{Name: "Alice"})
-func (t *Transaction) Query[T any](table string) *Model[T] {
-	return newModel[T](t.tx, table)
+func (t *Transaction) Query[T any](table ...string) *Model[T] {
+	return newModel[T](t.tx, tableFor[T](table))
 }
 
 // QueryTx returns an ORM query builder scoped to the given transaction.
@@ -117,8 +154,8 @@ func (t *Transaction) Raw(ctx context.Context, sql string, vars map[string]any) 
 	if err != nil {
 		return nil, err
 	}
-	if len(*res) == 0 {
+	if len(res) == 0 {
 		return nil, nil
 	}
-	return (*res)[0].Result, nil
+	return res[0].Result, nil
 }

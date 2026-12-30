@@ -197,12 +197,9 @@ func (m *integrationMigration) Name() string {
 }
 
 func (m *integrationMigration) Up(ctx context.Context, schema Schema) error {
-	schema.CreateTable(ctx, m.tableName, func(t *Table) {
+	return schema.CreateTable(ctx, m.tableName, func(t *Table) {
 		t.String("data")
 	})
-	built := (&Table{Name: m.tableName}).Build()
-	_, err := surrealdb.Query[any](ctx, m.db, built, nil)
-	return err
 }
 
 func (m *integrationMigration) Down(ctx context.Context, schema Schema) error {

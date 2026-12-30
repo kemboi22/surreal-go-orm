@@ -12,7 +12,7 @@ import (
 // hatch for DDL, aggregates, nested subqueries and atomic expressions that the
 // query builder cannot express; prefer the builder for everything else.
 func Raw[T any](ctx context.Context, db *surrealdb.DB, sql string, vars map[string]any) (*[]surrealdb.QueryResult[T], error) {
-	results, err := surrealdb.Query[T](ctx, db, sql, vars)
+	results, err := surrealdb.Query[T](ctx, db, sql, encodeVars(vars))
 	if err != nil {
 		return nil, err
 	}
